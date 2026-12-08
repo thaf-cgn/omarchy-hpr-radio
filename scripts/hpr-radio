@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# hpr-radio - play HPR (hpr.org) classic-country channels with mpv.
+# Used by the bar widget; also works from a terminal.
+#
+#   hpr-radio hpr1|hpr2|hpr3|hpr4   play a channel (same channel again = stop)
+#   hpr-radio stop                  stop the radio
+#   hpr-radio status                "<channel><TAB><song>" while playing, else nothing
+#   hpr-radio check                 print missing dependencies, exit 1 if the radio cannot run
+#
+# mpv runs in the background and is steered over a private IPC socket in
+# $XDG_RUNTIME_DIR/hpr-radio/ (owner-only). Nothing here needs root.
+
+set -uo pipefail
+
+dir="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/hpr-radio}"
+dir="${dir:-/tmp/hpr-radio-$UID}"
+sock="$dir/mpv.sock"
+state="$dir/channel"
+log="${XDG_STATE_HOME:-$HOME/.local/state}/hpr-radio.log"
+
+# The public HPR streams (MP3, 128 kbps), listed on https://hpr.org/listen
+declare -A url=(
+  [hpr1]="https://us2.maindigitalstream.com/ssl/7713"   # HPR1 Traditional Classic Country
+  [hpr2]="https://us2.maindigitalstream.com/ssl/7735"   # HPR2 Today's Classic Country
+  [hpr3]="https://us2.maindigitalstream.com/ssl/7791"   # HPR3 Heartland Christmas (seasonal)
+  [hpr4]="https://us2.maindigitalstream.com/ssl/7739"   # HPR4 Bluegrass Gospel
+)
+
+# Dependencies that are only needed for playing. mpv-mpris is optional: without it
+# the radio plays fine, but desktop widgets cannot show the song title.
+missing() {
+  local c
+  for c in mpv socat jq; do command -v "$c" >/dev/null || printf '%s ' "$c"; done
+}
+has_mpris() {
+  local f
+  for f in /etc/mpv/scripts/mpris.so /usr/lib/mpv-mpris/mpris.so "$HOME/.config/mpv/scripts/mpris.so"; do
+    [[ -e $f ]] && return 0
+  done
+  return 1
+}
+
+ipc() { printf '%s\n' "$1" | socat -T2 - "UNIX-CONNECT:$sock" 2>/dev/null; }
+
+# Read one mpv property. (No jq "//" here: it treats boolean false like null.)
+prop() {
+  ipc "{\"command\":[\"get_property\",\"$1\"]}" \
+    | jq -r 'if type == "object" and has("data") and .data != null then (.data | tostring) else empty end' 2>/dev/null \
+    | head -n1
+}
+
+running() { [[ -S $sock ]] && ipc '{"command":["get_property","idle-active"]}' | grep -q '"error":"success"'; }
+playing() { running && [[ $(prop idle-active) == false ]]; }
+channel() { cat "$state" 2>/dev/null; }
+
+start_mpv() {
+  rm -f "$sock"
+  # fd 9 is the lock below; mpv must not inherit it.
+  setsid mpv --no-video --idle=yes --no-terminal --really-quiet \
+    --input-ipc-server="$sock" \
+    --audio-client-name="HPR Radio" \
+    --stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5 \
+    "${url[$1]}" </dev/null >/dev/null 2>>"$log" 9>&- &
+  for _ in {1..50}; do running && break; sleep 0.1; done
+  echo "$1" >"$state"
+}
+
+switch_to() {
+  ipc "$(jq -cn --arg u "${url[$1]}" '{command:["loadfile",$u,"replace"]}')" >/dev/null
+  echo "$1" >"$state"
+}
+
+quit_mpv() {   # quit instead of pause: pausing a live stream lags behind when resumed
+  running && ipc '{"command":["quit"]}' >/dev/null
+  rm -f "$sock" "$state"
+}
+
+warn() {
+  echo "hpr-radio: $*" >&2
+  command -v notify-send >/dev/null && notify-send -a "HPR Radio" "HPR Radio" "$*"
+}
+
+mkdir -p "$dir" "$(dirname "$log")" && chmod 700 "$dir"
+
+case "${1:-}" in
+  hpr1|hpr2|hpr3|hpr4)
+    if need=$(missing) && [[ -n $need ]]; then
+      warn "missing packages: ${need}- see the plugin README"
+      exit 1
+    fi
+    exec 9>"$dir/lock"; flock -w 5 9    # serialize quick double clicks
+    if ! running; then
+      start_mpv "$1"
+    elif playing && [[ $(channel) == "$1" ]]; then
+      quit_mpv                          # same channel again -> stop
+    else
+      switch_to "$1"                    # another channel -> switch
+    fi ;;
+  stop)
+    command -v socat >/dev/null && quit_mpv ;;
+  status)
+    command -v socat >/dev/null && command -v jq >/dev/null && playing \
+      && printf '%s\t%s\n' "$(channel)" "$(prop media-title)" ;;
+  check)
+    need=$(missing)
+    [[ -n $need ]] && echo "missing: $need"
+    has_mpris || echo "optional: mpv-mpris (song title in the media widget)"
+    [[ -z $need ]] ;;
+  *)
+    echo "usage: hpr-radio hpr1|hpr2|hpr3|hpr4|stop|status|check" >&2
+    exit 2 ;;
+esac

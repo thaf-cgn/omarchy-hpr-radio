@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.thaf-cgn.hpr-radio",
+  "name": "HPR Radio",
+  "version": "1.0.0",
+  "author": "Thomas Andreas Ferdinand",
+  "description": "Play HPR classic-country radio (hpr.org) from four buttons in the bar",
+  "license": "MIT",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "HPR Radio",
+    "description": "HPR1 to HPR4 buttons: click to play or switch, right-click to stop",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "centerEnd"
+  }
+}
