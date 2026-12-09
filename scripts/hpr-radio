@@ -7,15 +7,22 @@
 #   hpr-radio status                "<channel><TAB><song>" while playing, else nothing
 #   hpr-radio check                 print missing dependencies, exit 1 if the radio cannot run
 #
-# mpv runs in the background and is steered over a private IPC socket in
-# $XDG_RUNTIME_DIR/hpr-radio/ (owner-only). Nothing here needs root.
+# mpv runs in the background and is steered over a private IPC socket in an
+# owner-only directory: $XDG_RUNTIME_DIR/hpr-radio/, or, if XDG_RUNTIME_DIR is
+# not set, ${XDG_CACHE_HOME:-~/.cache}/hpr-radio/. The PID of that mpv is
+# recorded there, so stop also works if the socket is gone. Play, switch and
+# stop take a lock, so quick clicks run one after another. Nothing here needs root.
 
 set -uo pipefail
 
-dir="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/hpr-radio}"
-dir="${dir:-/tmp/hpr-radio-$UID}"
+if [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
+  dir="$XDG_RUNTIME_DIR/hpr-radio"
+else
+  dir="${XDG_CACHE_HOME:-$HOME/.cache}/hpr-radio"
+fi
 sock="$dir/mpv.sock"
 state="$dir/channel"
+pidfile="$dir/mpv.pid"
 log="${XDG_STATE_HOME:-$HOME/.local/state}/hpr-radio.log"
 
 # The public HPR streams (MP3, 128 kbps), listed on https://hpr.org/listen
@@ -25,6 +32,43 @@ declare -A url=(
   [hpr3]="https://us2.maindigitalstream.com/ssl/7791"   # HPR3 Heartland Christmas (seasonal)
   [hpr4]="https://us2.maindigitalstream.com/ssl/7739"   # HPR4 Bluegrass Gospel
 )
+
+notify=yes   # set to no for status, which the widget runs every few seconds
+
+warn() {
+  echo "hpr-radio: $*" >&2
+  [[ $notify == yes ]] && command -v notify-send >/dev/null && notify-send -a "HPR Radio" "HPR Radio" "$*"
+  return 0
+}
+
+# Create the private directory if needed and make sure it really is ours:
+# a real directory (not a symlink), owned by us, without group/other permissions.
+ensure_private_dir() {
+  local why=""
+  # Missing: create the parent if needed (e.g. ~/.cache), then the directory itself
+  # with mode 700. Plain mkdir never follows a symlink at the end of the path.
+  if [[ ! -d ${dir%/*} ]]; then
+    mkdir -p -- "${dir%/*}" 2>/dev/null
+  fi
+  if [[ ! -e $dir && ! -L $dir ]]; then
+    mkdir -m 700 -- "$dir" 2>/dev/null
+  fi
+  if [[ -L $dir ]]; then
+    why="it is a symlink"
+  elif [[ ! -d $dir ]]; then
+    why="it is not a directory"
+  elif [[ $(stat -c %u -- "$dir" 2>/dev/null) != "$UID" ]]; then
+    why="it belongs to another user"
+  elif (( 8#$(stat -c %a -- "$dir" 2>/dev/null || echo 777) & 8#077 )); then
+    why="other users can access it"
+  elif (( ${#sock} > 107 )); then   # limit for UNIX socket paths on Linux
+    why="the path is too long for a socket"
+  fi
+  if [[ -n $why ]]; then
+    warn "not using $dir because $why"
+    exit 1
+  fi
+}
 
 # Dependencies that are only needed for playing. mpv-mpris is optional: without it
 # the radio plays fine, but desktop widgets cannot show the song title.
@@ -49,18 +93,86 @@ prop() {
     | head -n1
 }
 
-running() { [[ -S $sock ]] && ipc '{"command":["get_property","idle-active"]}' | grep -q '"error":"success"'; }
+running() {
+  command -v socat >/dev/null && [[ -S $sock ]] \
+    && ipc '{"command":["get_property","idle-active"]}' | grep -q '"error":"success"'
+}
 playing() { running && [[ $(prop idle-active) == false ]]; }
 channel() { cat "$state" 2>/dev/null; }
 
+# Is PID a living mpv of ours, i.e. one started with --input-ipc-server=<our socket>?
+our_mpv() {
+  local pid=$1 arg
+  [[ $pid =~ ^[0-9]+$ && -r /proc/$pid/cmdline ]] || return 1
+  [[ $(stat -c %u -- "/proc/$pid" 2>/dev/null) == "$UID" ]] || return 1
+  [[ $(sed 's/.*) //' "/proc/$pid/stat" | cut -d" " -f1 2>/dev/null) == Z ]] && return 1   # zombie
+  IFS= read -r -d '' arg <"/proc/$pid/cmdline" || return 1
+  [[ ${arg##*/} == mpv ]] || return 1
+  while IFS= read -r -d '' arg; do
+    [[ $arg == "--input-ipc-server=$sock" ]] && return 0
+  done <"/proc/$pid/cmdline"
+  return 1
+}
+
+# PIDs of all our living mpv processes: the recorded one and any other found in /proc
+# (for example from an older version of this script that did not record the PID).
+our_mpv_pids() {
+  local p pid
+  {
+    cat "$pidfile" 2>/dev/null
+    for p in /proc/[0-9]*; do
+      pid=${p#/proc/}
+      our_mpv "$pid" && echo "$pid"
+    done
+  } | sort -un | while read -r pid; do
+    our_mpv "$pid" && echo "$pid"
+  done
+}
+
+any_our_mpv() { [[ -n $(our_mpv_pids) ]]; }
+
+# Wait up to $2 tenths of a second until none of the PIDs $1 is our mpv any more.
+wait_gone() {
+  local pids=$1 i pid alive
+  for ((i = 0; i < $2; i++)); do
+    alive=no
+    for pid in $pids; do our_mpv "$pid" && alive=yes; done
+    [[ $alive == no ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+# Stop our mpv for sure: ask nicely over IPC, then SIGTERM, then SIGKILL, each only
+# for processes verified to be our mpv. Socket, state and PID files are removed
+# only after no such process is left.
+quit_mpv() {
+  local pids pid
+  pids=$(our_mpv_pids)
+  running && ipc '{"command":["quit"]}' >/dev/null
+  if [[ -n $pids ]] && ! wait_gone "$pids" 30; then
+    for pid in $pids; do our_mpv "$pid" && kill -- "$pid" 2>/dev/null; done
+    if ! wait_gone "$pids" 20; then
+      for pid in $pids; do our_mpv "$pid" && kill -KILL -- "$pid" 2>/dev/null; done
+      wait_gone "$pids" 10
+    fi
+  fi
+  if any_our_mpv || running; then
+    warn "could not stop mpv, keeping its control socket"
+    return 1
+  fi
+  rm -f -- "$sock" "$state" "$pidfile"
+}
+
 start_mpv() {
-  rm -f "$sock"
-  # fd 9 is the lock below; mpv must not inherit it.
+  quit_mpv || return 1   # never remove a socket that a living player still uses
+  # fd 9 is the lock; mpv must not inherit it.
   setsid mpv --no-video --idle=yes --no-terminal --really-quiet \
     --input-ipc-server="$sock" \
     --audio-client-name="HPR Radio" \
     --stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5 \
     "${url[$1]}" </dev/null >/dev/null 2>>"$log" 9>&- &
+  echo "$!" >"$pidfile"
   for _ in {1..50}; do running && break; sleep 0.1; done
   echo "$1" >"$state"
 }
@@ -70,17 +182,14 @@ switch_to() {
   echo "$1" >"$state"
 }
 
-quit_mpv() {   # quit instead of pause: pausing a live stream lags behind when resumed
-  running && ipc '{"command":["quit"]}' >/dev/null
-  rm -f "$sock" "$state"
+# Serialize play, switch and stop. If the lock cannot be taken, change nothing.
+take_lock() {
+  exec 9>>"$dir/lock" || { warn "cannot open $dir/lock"; exit 1; }
+  if ! flock -w 5 9; then
+    warn "another HPR Radio action is still running, please try again"
+    exit 1
+  fi
 }
-
-warn() {
-  echo "hpr-radio: $*" >&2
-  command -v notify-send >/dev/null && notify-send -a "HPR Radio" "HPR Radio" "$*"
-}
-
-mkdir -p "$dir" "$(dirname "$log")" && chmod 700 "$dir"
 
 case "${1:-}" in
   hpr1|hpr2|hpr3|hpr4)
@@ -88,19 +197,26 @@ case "${1:-}" in
       warn "missing packages: ${need}- see the plugin README"
       exit 1
     fi
-    exec 9>"$dir/lock"; flock -w 5 9    # serialize quick double clicks
-    if ! running; then
+    ensure_private_dir
+    mkdir -p -- "${log%/*}"
+    take_lock
+    if ! running && ! any_our_mpv; then
       start_mpv "$1"
     elif playing && [[ $(channel) == "$1" ]]; then
       quit_mpv                          # same channel again -> stop
-    else
+    elif running; then
       switch_to "$1"                    # another channel -> switch
+    else
+      start_mpv "$1"                    # orphaned player without socket -> restart cleanly
     fi ;;
   stop)
-    command -v socat >/dev/null && quit_mpv ;;
+    ensure_private_dir
+    take_lock
+    quit_mpv ;;
   status)
-    command -v socat >/dev/null && command -v jq >/dev/null && playing \
-      && printf '%s\t%s\n' "$(channel)" "$(prop media-title)" ;;
+    notify=no
+    ensure_private_dir
+    playing && printf '%s\t%s\n' "$(channel)" "$(prop media-title)" ;;
   check)
     need=$(missing)
     [[ -n $need ]] && echo "missing: $need"
