@@ -12,6 +12,10 @@
 # not set, ${XDG_CACHE_HOME:-~/.cache}/hpr-radio/. The PID of that mpv is
 # recorded there, so stop also works if the socket is gone. Play, switch and
 # stop take a lock, so quick clicks run one after another. Nothing here needs root.
+#
+# Upgrade from version 1.0.0: that version used /tmp/hpr-radio-$UID/ when XDG_RUNTIME_DIR
+# was not set. A player still running from it is found by its command line in /proc
+# (never through files in /tmp) and is ended by stop, play and switch.
 
 set -uo pipefail
 
@@ -24,6 +28,15 @@ sock="$dir/mpv.sock"
 state="$dir/channel"
 pidfile="$dir/mpv.pid"
 log="${XDG_STATE_HOME:-$HOME/.local/state}/hpr-radio.log"
+
+# Socket paths that version 1.0.0 may have given to a player that is still running:
+# /tmp/hpr-radio-$UID/ (used when XDG_RUNTIME_DIR was unset) and the default runtime
+# directory (used when it was set). They are only compared with command lines in
+# /proc, never opened.
+legacy=()
+for p in "/tmp/hpr-radio-$UID/mpv.sock" "/run/user/$UID/hpr-radio/mpv.sock"; do
+  [[ $p == "$sock" ]] || legacy+=("$p")
+done
 
 # The public HPR streams (MP3, 128 kbps), listed on https://hpr.org/listen
 declare -A url=(
@@ -100,22 +113,36 @@ running() {
 playing() { running && [[ $(prop idle-active) == false ]]; }
 channel() { cat "$state" 2>/dev/null; }
 
-# Is PID a living mpv of ours, i.e. one started with --input-ipc-server=<our socket>?
-our_mpv() {
-  local pid=$1 arg
+# Field N of /proc/PID/stat after the "(name)" part: 1 = state, 20 = start time.
+stat_field() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d" " -f"$2"; }
+
+# Is TOKEN a living mpv of ours that was started with --input-ipc-server=<one of the
+# socket paths after TOKEN>? TOKEN is a PID, optionally as PID:STARTTIME; with a start
+# time that must match too, so a reused PID is never taken for the old process.
+# Only /proc is used: own user, argv[0] is mpv, exact argument.
+mpv_with_sock() {
+  local pid=${1%%:*} start='' arg want
+  [[ $1 == *:* ]] && start=${1#*:}
+  shift
   [[ $pid =~ ^[0-9]+$ && -r /proc/$pid/cmdline ]] || return 1
-  [[ $(stat -c %u -- "/proc/$pid" 2>/dev/null) == "$UID" ]] || return 1
-  [[ $(sed 's/.*) //' "/proc/$pid/stat" | cut -d" " -f1 2>/dev/null) == Z ]] && return 1   # zombie
   IFS= read -r -d '' arg <"/proc/$pid/cmdline" || return 1
   [[ ${arg##*/} == mpv ]] || return 1
+  [[ $(stat -c %u -- "/proc/$pid" 2>/dev/null) == "$UID" ]] || return 1
+  [[ $(stat_field "$pid" 1) == Z ]] && return 1   # zombie
+  [[ -z $start || $(stat_field "$pid" 20) == "$start" ]] || return 1
   while IFS= read -r -d '' arg; do
-    [[ $arg == "--input-ipc-server=$sock" ]] && return 0
+    for want; do
+      [[ $arg == "--input-ipc-server=$want" ]] && return 0
+    done
   done <"/proc/$pid/cmdline"
   return 1
 }
+our_mpv() { mpv_with_sock "$1" "$sock" "${legacy[@]}"; }
+legacy_mpv() { mpv_with_sock "$1" "${legacy[@]}"; }
 
-# PIDs of all our living mpv processes: the recorded one and any other found in /proc
-# (for example from an older version of this script that did not record the PID).
+# Tokens PID:STARTTIME of all our living mpv processes: the recorded one and any other
+# found in /proc (for example from an older version of this script), including a
+# legacy player (see above). Only /proc is read for that, no file of the old version.
 our_mpv_pids() {
   local p pid
   {
@@ -125,13 +152,21 @@ our_mpv_pids() {
       our_mpv "$pid" && echo "$pid"
     done
   } | sort -un | while read -r pid; do
-    our_mpv "$pid" && echo "$pid"
+    our_mpv "$pid" && echo "$pid:$(stat_field "$pid" 20)"
+  done
+}
+
+legacy_mpv_pids() {
+  local p pid
+  for p in /proc/[0-9]*; do
+    pid=${p#/proc/}
+    legacy_mpv "$pid" && echo "$pid:$(stat_field "$pid" 20)"
   done
 }
 
 any_our_mpv() { [[ -n $(our_mpv_pids) ]]; }
 
-# Wait up to $2 tenths of a second until none of the PIDs $1 is our mpv any more.
+# Wait up to $2 tenths of a second until none of the tokens $1 is our mpv any more.
 wait_gone() {
   local pids=$1 i pid alive
   for ((i = 0; i < $2; i++)); do
@@ -143,20 +178,31 @@ wait_gone() {
   return 1
 }
 
+# Give the tokens $1 up to $2 tenths of a second to end by themselves, then SIGTERM,
+# then SIGKILL, each right after verifying PID, start time and identity again.
+end_pids() {
+  local pids=$1 pid
+  [[ -z $pids ]] && return 0
+  wait_gone "$pids" "$2" && return 0
+  for pid in $pids; do our_mpv "$pid" && kill -- "${pid%%:*}" 2>/dev/null; done
+  wait_gone "$pids" 20 && return 0
+  for pid in $pids; do our_mpv "$pid" && kill -KILL -- "${pid%%:*}" 2>/dev/null; done
+  wait_gone "$pids" 10
+}
+
+# A player left over from version 1.0.0 cannot be reached over IPC (we do not touch
+# its old socket), so it is ended right away.
+end_legacy() { end_pids "$(legacy_mpv_pids)" 0; }
+
 # Stop our mpv for sure: ask nicely over IPC, then SIGTERM, then SIGKILL, each only
 # for processes verified to be our mpv. Socket, state and PID files are removed
 # only after no such process is left.
 quit_mpv() {
-  local pids pid
+  local pids
+  end_legacy
   pids=$(our_mpv_pids)
   running && ipc '{"command":["quit"]}' >/dev/null
-  if [[ -n $pids ]] && ! wait_gone "$pids" 30; then
-    for pid in $pids; do our_mpv "$pid" && kill -- "$pid" 2>/dev/null; done
-    if ! wait_gone "$pids" 20; then
-      for pid in $pids; do our_mpv "$pid" && kill -KILL -- "$pid" 2>/dev/null; done
-      wait_gone "$pids" 10
-    fi
-  fi
+  end_pids "$pids" 30
   if any_our_mpv || running; then
     warn "could not stop mpv, keeping its control socket"
     return 1
@@ -200,6 +246,7 @@ case "${1:-}" in
     ensure_private_dir
     mkdir -p -- "${log%/*}"
     take_lock
+    end_legacy                          # an old player must not play along with the new one
     if ! running && ! any_our_mpv; then
       start_mpv "$1"
     elif playing && [[ $(channel) == "$1" ]]; then
